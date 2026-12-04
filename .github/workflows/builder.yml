@@ -1,0 +1,45 @@
+name: ISO builder
+
+on:
+  workflow_dispatch:
+  schedule:
+   - cron: '0 0 * * 0'
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+      - run: |
+          docker run --privileged -v /dev:/dev -v "$PWD:/w" -w /w archlinux:latest bash -ec '
+            pacman -Syu --noconfirm archiso
+            pacman-key --init
+            pacman-key --populate archlinux
+            key=3A9917BF0DED5C13F69AC68FABEC0A1208037BE9
+            pacman-key --recv-keys "$key"
+            pacman-key --finger "$key" | tr -d "[:space:]" | grep -q "$key"
+            pacman-key --lsign-key "$key"
+            cp -a /usr/share/archiso/configs/releng archlive
+            printf "\n[archzfs]\nSigLevel = Required\nServer = https://github.com/archzfs/archzfs/releases/download/experimental\n" >> archlive/pacman.conf
+            pacman --config archlive/pacman.conf -Sy
+            grep -vx linux archlive/packages.x86_64 > /tmp/packages
+            mv /tmp/packages archlive/packages.x86_64
+            printf "%s\n" linux-lts linux-lts-headers zfs-dkms zfs-utils >> archlive/packages.x86_64
+            sed -i -E "s/(vmlinuz|initramfs)-linux/&-lts/g" archlive/efiboot/loader/entries/*.conf archlive/syslinux/*.cfg archlive/grub/*.cfg
+            mkdir -p archlive/airootfs/etc/modules-load.d
+            printf "zfs\n" > archlive/airootfs/etc/modules-load.d/zfs.conf
+            mkarchiso -v -w /tmp/archiso-tmp -o out archlive
+            for iso in out/*.iso; do (cd out && sha256sum "$(basename "$iso")") > "$iso.sha256"; done
+            pacman --config archlive/pacman.conf -Si linux-lts linux-lts-headers zfs-dkms zfs-utils |
+              awk -F ": *" "
+                /^Name[[:space:]]*:/ { name=\$2 }
+                /^Version[[:space:]]*:/ { printf \"- %s %s\\n\", name, \$2 }
+              " > notes.md
+          '
+          gh release list --json tagName -q '.[].tagName' | xargs -rn1 gh release delete -y --cleanup-tag
+          gh release create "$(date -u +%Y%m%d)" out/*.iso out/*.iso.sha256 -F notes.md
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
